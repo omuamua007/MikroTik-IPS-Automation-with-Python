@@ -1,0 +1,11 @@
+# Segredos - NUNCA subir
+.env
+
+# Dados locais (banco SQLite, logs)
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
