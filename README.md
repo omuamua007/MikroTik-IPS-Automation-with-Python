@@ -1,106 +1,147 @@
-🛠️ Cenário do Laboratório
-Roteador: MikroTik RouterOS v7.x (VMware).
+# MikroTik IPS Automation — Suricata Edition
 
-Atacante: Kali Linux (Metasploit/Nmap).
+Sistema de prevenção de intrusão (IPS) orientado a eventos, que conecta um sensor **Suricata IDS** a um roteador **MikroTik** para detectar e bloquear automaticamente tentativas de ataque em tempo real — com pontuação de ameaça, honeypot (tarpit), geolocalização de atacantes e alertas via Telegram.
 
-Controlador: Python 3.13 via Termux (Smartphone).
+Este projeto evoluiu de um monitor por polling simples para uma arquitetura orientada a eventos: o script escuta os logs do Suricata via SSH e reage imediatamente, em vez de checar periodicamente.
 
-Interface de Comunicação: RouterOS API (Porta 8728).
-🌐 Arquitetura de Conectividade (VMware Workstation)
-Para que o script Python rodando no Android (Termux) pudesse controlar o roteador virtual e monitorar o ataque do Kali Linux, a estrutura de rede foi desenhada da seguinte forma:
+## Arquitetura
 
-1. Adaptador 1: Bridge (Comunicação com o Termux)
-Função: Conecta a interface do MikroTik diretamente à rede Wi-Fi/LAN física.
+```
+┌─────────────┐      SSH (tail -F)      ┌──────────────────┐
+│   Alpine     │ ───────────────────►   │   ips_monitor.py  │
+│  + Suricata  │   fast.log em tempo     │   (orquestrador)  │
+│    (IDS)     │        real             └─────────┬─────────┘
+└─────────────┘                                    │
+                                                     │ score de ameaça
+                                                     │ atinge o limite
+                                                     ▼
+                                          ┌────────────────────┐
+                                          │  MikroTik RouterOS  │
+                                          │  (API - bloqueio)   │
+                                          └────────────────────┘
+                                                     │
+                        ┌────────────────────────────┼────────────────────────────┐
+                        ▼                            ▼                            ▼
+                ┌───────────────┐          ┌──────────────────┐          ┌──────────────┐
+                │ Tarpit (2222)  │          │  SQLite (fila)    │          │  Telegram    │
+                │ prende scanners│          │  histórico de     │          │  alerta em   │
+                │ com respostas  │          │  incidentes       │          │  tempo real  │
+                │ lentas         │          └──────────────────┘          └──────────────┘
+                └───────────────┘
+```
 
-Objetivo no Lab: Permitir que o script Python, executado via Termux no smartphone, alcance a API do MikroTik (porta 8728) através do IP da rede local.
+## Como funciona
 
-2. Adaptador 2: Host-Only (Rede do Lab / Target)
-Função: Cria um segmento de rede isolado dentro do VMware (10.0.0.0/24).
+1. O script se conecta via **SSH** a um sensor Suricata (ex.: um Alpine Linux rodando Suricata em Docker) e acompanha o log `fast.log` em tempo real (`tail -F`).
+2. Cada linha de alerta é interpretada para extrair **IP de origem** e **porta de destino**.
+3. Um **motor de threat score** (`ThreatScoreEngine`) acumula pontos por IP dentro de uma janela de tempo deslizante, ponderando portas sensíveis (SSH, Telnet, WinBox, API do MikroTik).
+4. Ao ultrapassar o limite configurado, o IP é:
+   - Bloqueado automaticamente no MikroTik (`/ip/firewall/address-list`) por 30 minutos;
+   - Redirecionado para o módulo **tarpit**, que prende scanners com um banner SSH falso entregue caractere por caractere;
+   - Geolocalizado (via `ip-api.com`) e registrado no **SQLite**;
+   - Notificado em tempo real via **Telegram**.
+5. Uma thread dedicada **sincroniza periodicamente** a lista de bloqueio com o MikroTik, garantindo que IPs cujo bloqueio expirou voltem a ser monitorados normalmente.
 
-Objetivo no Lab: É nesta rede que o Kali Linux reside. O MikroTik atua como o Gateway (10.0.0.1), monitorando todo o tráfego que passa por esta interface para detectar varreduras do Nmap.
+## Funcionalidades
 
-3. Adaptador 3: NAT (Saída para Internet)
-Função: Prover conexão externa para as máquinas virtuais.
+- 🔥 Detecção orientada a eventos (SSH + `tail -F`), não por polling
+- 📊 Motor de threat score com janela de tempo configurável
+- 🛡️ Bloqueio automático via API do MikroTik
+- 🍯 Honeypot/tarpit na porta 2222 para prender scanners
+- 🌍 Geolocalização de atacantes com cache
+- 💾 Persistência assíncrona de incidentes em SQLite (fila, sem travar o loop principal)
+- 📲 Alertas em tempo real via Telegram
+- 🔄 Sincronização periódica com o MikroTik (corrige bloqueios expirados)
+- ♻️ Reconexão automática em caso de queda de SSH ou da API
 
-Objetivo no Lab: Utilizado para que o MikroTik e o Kali possam baixar pacotes e atualizações, saindo via src-nat (Masquerade) pela infraestrutura do hospedeiro.
+## Requisitos
 
-🛠️ Configuração de Saída (Masquerade)
-Para que o Kali Linux (na rede Host-Only) consiga navegar via NAT, a seguinte regra de firewall foi aplicada:,
-/ip firewall nat
-add chain=srcnat out-interface=ether-NAT action=masquerade comment="Saida para Internet"
+- Python 3.9+
+- Um roteador MikroTik com API habilitada
+- Um sensor Suricata acessível via SSH (testado com Suricata em Docker sobre Alpine Linux)
+- Um bot do Telegram (via [@BotFather](https://t.me/BotFather)) e o `chat_id` de destino
 
-⚙️ Configuração do MikroTik (Firewall)
-Para o script funcionar, primeiro configurei o "gatilho" no Firewall do RouterOS. A regra abaixo bloqueia qualquer IP que entre na lista dinâmica criada pelo Python:
+## Instalação
 
-Bash
-/ip firewall filter
-add chain=input src-address-list=BLOQUEIO_AUTOMATICO action=drop comment="IPS: Bloqueio Automatico"
+```bash
+git clone https://github.com/omuamua007/MikroTik-IPS-Automation-with-Python.git
+cd MikroTik-IPS-Automation-with-Python
+pip install -r requirements.txt
+```
 
-Bash
-/ip service enable api
-🐍 O Script Python (A Inteligência)
-O script utiliza a biblioteca routeros_api para monitorar a tabela de conexões.
+## Configuração
 
-Lógica de Funcionamento:
-Varredura: O script consulta o recurso /ip/firewall/connection a cada 1 segundo.
+Copie o arquivo de exemplo e preencha com seus valores reais:
 
-Contagem: Ele filtra conexões originadas na rede alvo (10.0.0.0/24) e conta quantas conexões simultâneas cada IP possui.
+```bash
+cp .env.example .env
+```
 
-Decisão: Se um IP exceder o limite (ex: 5 conexões simultâneas), ele é classificado como um possível ataque de port scanning.
+Edite o `.env`:
 
-Ação: O script envia um comando para o MikroTik adicionando o IP infrator à address-list com um timeout de 5 minutos.
+```env
+TELEGRAM_TOKEN=seu_token_do_botfather_aqui
+TELEGRAM_CHAT_ID=seu_chat_id_aqui
 
-🚀 Script Base (Versão para Evolução)
-Abaixo, a versão funcional que utilizei no laboratório. Ela inclui tratamento de exceções para evitar travamentos caso o IP já esteja bloqueado.
+MIKROTIK_HOST=192.168.1.6
+MIKROTIK_USER=admin
+MIKROTIK_PASS=sua_senha_aqui
 
-Python
-import routeros_api
-import time
+ALPINE_HOST=192.168.46.101
+ALPINE_USER=root
+ALPINE_PASS=sua_senha_aqui
+SURICATA_LOG_PATH=/var/log/suricata/fast.log
+```
 
-# Conexão com o RouterOS
-HOST = 'seu_ip_aqui'
-USER = 'admin'
-PASS = 'sua_senha'
-LIMITE = 5
+> ⚠️ **O arquivo `.env` nunca deve ser commitado.** Ele já está no `.gitignore` deste projeto.
 
-def monitor_ips():
-    connection = routeros_api.RouterOsApiPool(HOST, username=USER, password=PASS, plaintext_login=True)
-    api = connection.get_api()
-    
-    print("--- Sistema de Defesa Ativo ---")
-    
-    try:
-        while True:
-            conexoes = api.get_resource('/ip/firewall/connection').get()
-            contador = {}
-            
-            # Pegamos quem já está bloqueado para evitar duplicidade
-            lista_negra = api.get_resource('/ip/firewall/address-list').get()
-            bloqueados = [i.get('address') for i in lista_negra if i.get('list') == 'BLOQUEIO_AUTOMATICO']
+## Uso
 
-            for conn in conexoes:
-                ip = conn.get('src-address', '').split(':')[0]
-                
-                # Regras de exceção (Gateway e Local)
-                if ip.startswith('10.0.0') and ip != '10.0.0.2':
-                    contador[ip] = contador.get(ip, 0) + 1
-                    
-                    if contador[ip] >= LIMITE and ip not in bloqueados:
-                        print(f"ALERTA: Bloqueando {ip}!")
-                        try:
-                            api.get_resource('/ip/firewall/address-list').add(
-                                list='BLOQUEIO_AUTOMATICO', address=ip, timeout='00:05:00'
-                            )
-                        except: pass
-            time.sleep(1)
-    except KeyboardInterrupt:
-        connection.disconnect()
+```bash
+python ips_monitor.py
+```
 
-if __name__ == "__main__":
-    monitor_ips()
-📈 Próximos Passos (To-Do)
-[ ] Implementar filtro por tcp-state para evitar falsos positivos de conexões antigas.
+O script vai:
+- Conectar ao MikroTik e ao sensor Suricata;
+- Subir o servidor de tarpit na porta 2222;
+- Começar a escutar o `fast.log` e reagir a alertas em tempo real.
 
-[ ] Adicionar logs em arquivo .log para auditoria posterior.
+Logs são gravados em `data/secops_ips.log` e o histórico de incidentes em `data/seguranca_soc.db` (SQLite).
 
-[ ] Criar uma interface gráfica (Dashboard) para visualizar os bloqueios.
+## Parâmetros ajustáveis
+
+No topo do script (`ips_monitor.py`):
+
+| Parâmetro | Descrição | Padrão |
+|---|---|---|
+| `JANELA_TEMPO` | Janela de tempo (segundos) para acumular o threat score | `10` |
+| `SCORE_BLOQUEIO` | Pontuação mínima para acionar o bloqueio | `15` |
+| `WHITELIST` | IPs que nunca serão bloqueados | `127.0.0.1, 0.0.0.0, 192.168.1.1` |
+| `INTERVALO_SYNC_MIKROTIK` | Intervalo (segundos) da sincronização com o MikroTik | `60` |
+
+Portas monitoradas e seus pesos: `22` e `23` (5 pts), `8291` e `8728` (4 pts).
+
+## Estrutura do projeto
+
+```
+.
+├── ips_monitor.py       # Script principal
+├── requirements.txt      # Dependências
+├── .env.example          # Modelo de variáveis de ambiente
+├── .gitignore
+└── data/                 # Gerado automaticamente (logs + banco SQLite, ignorado pelo Git)
+```
+
+## Roadmap / próximos passos
+
+- [ ] Dashboard (PyQt/Streamlit) para visualizar incidentes do SQLite em tempo real
+- [ ] Suporte a múltiplos sensores Suricata simultâneos
+- [ ] Testes automatizados para o parser de log e o threat score engine
+
+## Aviso
+
+Esta ferramenta automatiza bloqueios de rede em tempo real. Teste em ambiente de laboratório antes de usar em produção, e ajuste `WHITELIST` e `SCORE_BLOQUEIO` para o seu contexto — bloqueios mal calibrados podem afetar tráfego legítimo.
+
+## Autor
+
+Desenvolvido por [@omuamua007](https://github.com/omuamua007) — técnico de telecom, estudando redes, segurança e programação.
